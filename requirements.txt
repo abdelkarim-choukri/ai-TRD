@@ -1,0 +1,31 @@
+# ── Core Data ────────────────────────────────────────────────
+ccxt==4.3.93
+pandas==2.2.2
+numpy==1.26.4
+ta==0.11.0
+
+# ── Database ─────────────────────────────────────────────────
+psycopg2-binary==2.9.9
+sqlalchemy==2.0.30
+
+# ── Cache ────────────────────────────────────────────────────
+redis==5.0.4
+
+# ── Machine Learning ─────────────────────────────────────────
+lightgbm==4.3.0
+xgboost==2.0.3
+scikit-learn==1.4.2
+shap==0.45.0
+arch==6.3.0
+
+# ── Deep Learning (install separately with CUDA flag) ────────
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1+cu121
+
+# ── Agent & Async ────────────────────────────────────────────
+apscheduler==3.10.4
+aiohttp==3.9.5
+websockets==12.0
+
+# ── Config & Utils ───────────────────────────────────────────
+python-dotenv==1.0.1

@@ -1,0 +1,12 @@
+trading_env/
+miniconda3/
+__pycache__/
+*.pyc
+*.pkl
+*.pth
+models/*.pkl
+models/*.json
+logs/*.log
+.env
+*.egg-info/
+.DS_Store

@@ -1,0 +1,33 @@
+
+services:
+
+  # Redis — real-time data cache for market data and agent state
+  redis:
+    image: redis:7.2-alpine
+    container_name: redis-crypto
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Grafana — monitoring dashboard for trades and system health
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana-crypto
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  grafana_data:
