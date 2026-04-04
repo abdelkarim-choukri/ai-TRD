@@ -155,6 +155,64 @@ class MetaModel:
         else:
             return round(cp, 2), [round(cp - atr, 2), round(cp + atr, 2)], round(cp - atr*1.5, 2)
 
+    def _adaptive_confidence(self, signals, direction, base_confidence):
+        """
+        Adjust confidence based on specialist agreement and signal consistency.
+        
+        Factors:
+        1. Agreement count: More specialists agreeing = higher confidence
+        2. Confidence spread: Lower spread (consistent signals) = higher confidence
+        3. Directional strength: Weighted by specialist confidence
+        
+        Returns adjusted confidence (0.0 - 1.0).
+        """
+        if not signals:
+            return base_confidence
+
+        # Count agreeing specialists
+        agreeing = sum(1 for sig in signals.values()
+                      if sig.get("direction") == direction)
+        total = len(signals)
+        agreement_ratio = agreeing / total if total > 0 else 0.0
+
+        # Calculate confidence spread (std dev of confidences)
+        confidences = [float(sig.get("confidence", 0.5)) for sig in signals.values()]
+        if confidences:
+            avg_conf = sum(confidences) / len(confidences)
+            spread = sum((c - avg_conf) ** 2 for c in confidences) / len(confidences)
+            spread = spread ** 0.5  # std dev
+        else:
+            spread = 0.0
+
+        # Directional strength (weighted sum of confidences for agreeing specialists)
+        directional_strength = sum(
+            float(sig.get("confidence", 0.5))
+            for sig in signals.values()
+            if sig.get("direction") == direction
+        ) / total if total > 0 else 0.0
+
+        # Adaptive weights
+        # Agreement contributes up to +0.15
+        agreement_bonus = agreement_ratio * 0.15
+        # Low spread contributes up to +0.10
+        spread_bonus = max(0.0, 0.10 - spread * 2.0)
+        # Directional strength contributes up to +0.10
+        strength_bonus = directional_strength * 0.10
+
+        # Cap total adjustment at +0.25
+        total_bonus = min(0.25, agreement_bonus + spread_bonus + strength_bonus)
+
+        adjusted_confidence = min(0.95, base_confidence + total_bonus)
+
+        logger.debug(
+            f"Adaptive confidence: base={base_confidence:.3f}, "
+            f"agreement={agreement_ratio:.2f}, spread={spread:.3f}, "
+            f"strength={directional_strength:.3f}, bonus={total_bonus:.3f}, "
+            f"adjusted={adjusted_confidence:.3f}"
+        )
+
+        return adjusted_confidence
+
     def generate_forecast(self, signals, current_price, symbol="UNKNOWN") -> Forecast:
         if not signals:
             return self._empty_forecast(symbol, current_price)
@@ -173,6 +231,10 @@ class MetaModel:
         """V1: weighted average consensus."""
         weights = self._normalize_weights(list(signals.keys()))
         direction, confidence, agreement = self._compute_consensus_v1(signals, weights)
+
+        # Apply adaptive confidence adjustment
+        confidence = self._adaptive_confidence(signals, direction, confidence)
+
         fp, pr, inv = self._compute_forecast_price(current_price, direction, confidence, signals)
 
         parts = agreement.split(" of ")
@@ -198,6 +260,9 @@ class MetaModel:
         except Exception as e:
             logger.warning(f"{symbol} stacker failed, falling back to v1: {e}")
             return self._forecast_v1(signals, current_price, symbol)
+
+        # Apply adaptive confidence adjustment
+        confidence = self._adaptive_confidence(signals, direction, confidence)
 
         agreement = self._compute_agreement(signals, direction)
         fp, pr, inv = self._compute_forecast_price(current_price, direction, confidence, signals)

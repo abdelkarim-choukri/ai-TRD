@@ -3,6 +3,8 @@ exchange_client.py — Data Layer
 Calls HTX REST API directly using requests library.
 Bypasses ccxt entirely to avoid the blocked /v2/reference/currencies endpoint.
 HTX public market data endpoints are accessible in China.
+
+Sprint 11 change: added macro_tf = "1d" for daily candles.
 Location: src/data/exchange_client.py
 """
 
@@ -53,8 +55,9 @@ class ExchangeClient:
         self.trading_pairs: list[str] = os.getenv(
             "TRADING_PAIRS", "BTC/USDT"
         ).split(",")
-        self.primary_tf: str = os.getenv("PRIMARY_TIMEFRAME", "1h")
+        self.primary_tf: str   = os.getenv("PRIMARY_TIMEFRAME",   "1h")
         self.secondary_tf: str = os.getenv("SECONDARY_TIMEFRAME", "4h")
+        self.macro_tf: str     = os.getenv("MACRO_TIMEFRAME",     "1d")
 
     def _symbol_to_htx(self, symbol: str) -> str:
         """
@@ -72,7 +75,6 @@ class ExchangeClient:
             def _init():
                 session = requests.Session()
                 session.timeout = 30
-                # Test with BTC ticker
                 url = f"{HTX_BASE}/market/detail/merged"
                 resp = session.get(url, params={"symbol": "btcusdt"})
                 data = resp.json()
@@ -129,14 +131,13 @@ class ExchangeClient:
             candles = list(reversed(data["data"]))
 
             df = pd.DataFrame(candles)
-            # HTX uses 'id' for timestamp (Unix seconds), rename to match our schema
             df["timestamp"] = pd.to_datetime(df["id"], unit="s")
             df = df.rename(columns={
                 "open": "open",
                 "high": "high",
                 "low": "low",
                 "close": "close",
-                "vol": "volume"  # HTX uses 'vol' not 'volume'
+                "vol": "volume"
             })
             df = df[["timestamp", "open", "high", "low", "close", "volume"]]
             df.set_index("timestamp", inplace=True)
@@ -155,7 +156,6 @@ class ExchangeClient:
     ) -> dict:
         """
         Fetches order book — buy (bid) and sell (ask) orders at each price level.
-        Used by the Volume model to measure buying/selling pressure.
 
         Args:
             symbol: Trading pair e.g. 'BTC/USDT'
@@ -172,7 +172,7 @@ class ExchangeClient:
                 resp = self.session.get(url, params={
                     "symbol": htx_symbol,
                     "depth": depth,
-                    "type": "step0",  # step0 = no price aggregation
+                    "type": "step0",
                 })
                 return resp.json()
 
@@ -182,8 +182,8 @@ class ExchangeClient:
                 raise ValueError(f"HTX API error: {data}")
 
             order_book = {
-                "bids": data["tick"]["bids"],  # [[price, qty], ...]
-                "asks": data["tick"]["asks"],  # [[price, qty], ...]
+                "bids": data["tick"]["bids"],
+                "asks": data["tick"]["asks"],
             }
 
             logger.info(
@@ -219,12 +219,12 @@ class ExchangeClient:
 
             tick = data["tick"]
             ticker = {
-                "symbol":  symbol,
-                "last":    tick["close"],
-                "high":    tick["high"],
-                "low":     tick["low"],
-                "volume":  tick["vol"],
-                "open":    tick["open"],
+                "symbol": symbol,
+                "last":   tick["close"],
+                "high":   tick["high"],
+                "low":    tick["low"],
+                "volume": tick["vol"],
+                "open":   tick["open"],
             }
 
             logger.info(f"{symbol} current price: {ticker['last']}")
@@ -243,26 +243,21 @@ class ExchangeClient:
 
 
 async def main() -> None:
-    """
-    Day 3 verification script.
-    Confirms live OHLCV and order book data for all 4 trading pairs.
-    """
+    """Day 3 verification script."""
     client = ExchangeClient()
 
     try:
         await client.connect()
 
         for pair in client.trading_pairs:
-            # Fetch OHLCV candles
             df = await client.fetch_ohlcv(pair, client.primary_tf, limit=10)
             print(f"\n{pair} — Last 3 candles ({client.primary_tf}):")
             print(df.tail(3))
 
-            # Fetch order book
             ob = await client.fetch_order_book(pair)
-            best_bid = ob['bids'][0][0]  # highest buy order price
-            best_ask = ob['asks'][0][0]  # lowest sell order price
-            spread = best_ask - best_bid  # gap between buy and sell price
+            best_bid = ob['bids'][0][0]
+            best_ask = ob['asks'][0][0]
+            spread = best_ask - best_bid
             print(f"Best bid: {best_bid} | Best ask: {best_ask} | Spread: {spread:.4f}")
 
     finally:

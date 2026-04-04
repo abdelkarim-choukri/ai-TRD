@@ -5,6 +5,8 @@ Fetches market data from HTX on a schedule and writes to both:
   - TimescaleDB (permanent historical storage for model training)
   - Redis (real-time cache for live model inference)
 Runs continuously until stopped with Ctrl+C.
+
+Sprint 11 change: added 1d (macro) timeframe to OHLCV loop.
 Location: src/data/pipeline.py
 """
 
@@ -33,15 +35,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # How often to fetch data (seconds)
-OHLCV_INTERVAL    = 60   # Fetch new candles every 60 seconds
-ORDERBOOK_INTERVAL = 10  # Fetch order book every 10 seconds
-TICKER_INTERVAL    = 5   # Fetch ticker every 5 seconds
+OHLCV_INTERVAL     = 60   # Fetch new candles every 60 seconds
+ORDERBOOK_INTERVAL = 10   # Fetch order book every 10 seconds
+TICKER_INTERVAL    = 5    # Fetch ticker every 5 seconds
 
 
 class DataPipeline:
     """
     Orchestrates all data collection tasks.
     Runs three parallel loops — one per data type — each on its own interval.
+    Sprint 11: now collects 1h, 4h, and 1d candles for all pairs.
     """
 
     def __init__(self) -> None:
@@ -115,22 +118,25 @@ class DataPipeline:
         """
         Fetches OHLCV candles every OHLCV_INTERVAL seconds.
         Writes to both Redis (latest 50 candles) and TimescaleDB (all candles).
-        Fetches both 1h and 4h timeframes for all pairs.
+        Sprint 11: fetches 1h, 4h, and 1d timeframes for all pairs.
+        The 1d candle only changes once per day but we check every minute
+        so we never miss it.
         """
         logger.info(f"OHLCV loop started — interval: {OHLCV_INTERVAL}s")
+        logger.info(f"Timeframes: {self.exchange.primary_tf}, "
+                    f"{self.exchange.secondary_tf}, {self.exchange.macro_tf}")
         while self.running:
             try:
                 for pair in self.exchange.trading_pairs:
                     for tf in [
                         self.exchange.primary_tf,
-                        self.exchange.secondary_tf
+                        self.exchange.secondary_tf,
+                        self.exchange.macro_tf,
                     ]:
                         df = await self.exchange.fetch_ohlcv(
                             pair, tf, limit=100
                         )
-                        # Write to TimescaleDB — permanent storage
                         await self.db.save_ohlcv(df, pair, tf)
-                        # Write to Redis — fast access for models
                         await self.cache.set_latest_ohlcv(pair, tf, df)
 
             except Exception as e:
@@ -141,27 +147,19 @@ class DataPipeline:
 
 async def main() -> None:
     """
-    Day 6 verification — runs the pipeline for 30 seconds then stops.
-    In production this runs indefinitely.
+    Runs the pipeline indefinitely until Ctrl+C.
+    Sprint 11: removed 30-second test timeout — pipeline now runs permanently.
     """
     pipeline = DataPipeline()
 
     try:
-        # Run for 30 seconds to verify everything works
-        await asyncio.wait_for(pipeline.start(), timeout=30)
-
-    except asyncio.TimeoutError:
-        # Expected — we set a 30 second limit for testing
-        logger.info("30 second test complete")
+        await pipeline.start()
 
     except KeyboardInterrupt:
         logger.info("Stopped by user")
 
     finally:
         await pipeline.stop()
-
-    print("\n✅ Day 6 complete — full data pipeline running")
-    print("To run permanently: remove the timeout and run pipeline.start()")
 
 
 if __name__ == "__main__":
