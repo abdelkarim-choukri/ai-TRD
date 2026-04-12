@@ -136,8 +136,9 @@ class Database:
                     for ts, row in df.iterrows():
                         rows.append((
                             ts, symbol, timeframe,
-                            row["open"], row["high"],
-                            row["low"], row["close"], row["volume"]
+                            float(row["open"]), float(row["high"]),
+                            float(row["low"]), float(row["close"]),
+                            float(row["volume"])
                         ))
 
                     psycopg2.extras.execute_values(
@@ -158,6 +159,8 @@ class Database:
 
         except Exception as e:
             logger.error(f"Failed to save OHLCV for {symbol}: {e}")
+            if self.conn:
+                self.conn.rollback()
             raise
 
     async def save_order_book_snapshot(
@@ -212,6 +215,8 @@ class Database:
 
         except Exception as e:
             logger.error(f"Failed to save order book for {symbol}: {e}")
+            if self.conn:
+                self.conn.rollback()
             raise
 
     async def fetch_ohlcv(

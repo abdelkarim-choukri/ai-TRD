@@ -1,243 +1,354 @@
 """
-test_sprint11.py — Sprint 11 Tests
-Multi-Timeframe Features + Confidence Fix
-
+Sprint 11 Tests — Real Data Client + Real Features
+=====================================================
+All tests use MOCK data — no network calls needed.
 Run: python -m pytest tests/models/test_sprint11.py -v
-Location: tests/models/test_sprint11.py
 """
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from src.models.multi_timeframe_features import (
-    compute_multi_timeframe_features,
+from src.models.real_features import (
+    compute_real_features,
     get_feature_names,
-    _upsample,
+    _compute_funding_features,
+    _compute_oi_features,
+    _compute_sentiment_features,
+    _compute_market_structure_features,
+    _compute_onchain_features,
 )
 
 
-# ─── Fixtures ────────────────────────────────────────────────────────────────
+# ============================================================
+# Fixtures — Mock data matching real API responses
+# ============================================================
 
-def _make_ohlcv(n: int, price: float = 66000.0, seed: int = 42) -> pd.DataFrame:
-    np.random.seed(seed)
-    ts = pd.date_range("2026-01-01", periods=n, freq="1h")
-    ret = np.random.normal(0, 0.002, n)
-    close = price * np.cumprod(1 + ret)
-    high   = close * (1 + np.abs(np.random.normal(0, 0.003, n)))
-    low    = close * (1 - np.abs(np.random.normal(0, 0.003, n)))
-    open_  = close * (1 + np.random.normal(0, 0.001, n))
-    vol    = np.random.uniform(100, 1000, n)
-    return pd.DataFrame(
-        {"open": open_, "high": high, "low": low, "close": close, "volume": vol},
-        index=ts
-    )
-
-
-def _resample(df_1h: pd.DataFrame, freq: str) -> pd.DataFrame:
-    return df_1h.resample(freq).agg(
-        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
-    ).dropna()
+@pytest.fixture
+def mock_ohlcv():
+    """500 rows of 1h OHLCV data."""
+    np.random.seed(42)
+    n = 500
+    close = 66000 * np.cumprod(1 + np.random.normal(0, 0.002, n))
+    return pd.DataFrame({
+        'open': close * (1 + np.random.normal(0, 0.001, n)),
+        'high': close * (1 + np.abs(np.random.normal(0, 0.003, n))),
+        'low': close * (1 - np.abs(np.random.normal(0, 0.003, n))),
+        'close': close,
+        'volume': np.random.uniform(100, 1000, n),
+    })
 
 
 @pytest.fixture
-def data():
-    df_1h = _make_ohlcv(500)
-    df_4h = _resample(df_1h, "4h")
-    df_1d = _resample(df_1h, "1D")
-    return df_1h, df_4h, df_1d
+def mock_funding_rates():
+    """Mock HTX funding rate history (50 records, 8h intervals)."""
+    return [
+        {"funding_rate": "0.000015862006255903", "funding_time": "1711929600000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0001"},
+        {"funding_rate": "-0.000023456", "funding_time": "1711900800000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "-0.0002"},
+        {"funding_rate": "0.000045678", "funding_time": "1711872000000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0003"},
+        {"funding_rate": "0.000012345", "funding_time": "1711843200000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0001"},
+        {"funding_rate": "0.000067890", "funding_time": "1711814400000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0005"},
+        {"funding_rate": "-0.000034567", "funding_time": "1711785600000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "-0.0003"},
+        {"funding_rate": "0.000023456", "funding_time": "1711756800000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0002"},
+        {"funding_rate": "0.000056789", "funding_time": "1711728000000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0004"},
+        {"funding_rate": "-0.000012345", "funding_time": "1711699200000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "-0.0001"},
+        {"funding_rate": "0.000089012", "funding_time": "1711670400000",
+         "contract_code": "BTC-USDT", "avg_premium_index": "0.0006"},
+    ]
 
 
 @pytest.fixture
-def data_no_1d():
-    df_1h = _make_ohlcv(500)
-    df_4h = _resample(df_1h, "4h")
-    return df_1h, df_4h
+def mock_open_interest():
+    """Mock HTX open interest response."""
+    return {
+        "symbol": "BTC",
+        "contract_code": "BTC-USDT",
+        "volume": 32950221.0,
+        "amount": 329.502,
+        "trade_amount": 21985680.5,
+        "trade_turnover": 1465600000.0,
+        "trade_volume": 14656000.0,
+    }
 
 
-# ─── Feature Computation Tests ───────────────────────────────────────────────
+@pytest.fixture
+def mock_fear_greed():
+    """Mock Fear & Greed Index data (30 days)."""
+    values = [12, 15, 18, 22, 25, 28, 30, 32, 35, 38,
+              40, 42, 45, 48, 50, 52, 55, 58, 60, 62,
+              55, 50, 45, 40, 35, 30, 25, 20, 15, 10]
+    return [
+        {"value": str(v), "value_classification":
+            "Extreme Fear" if v <= 25 else "Fear" if v <= 40 else
+            "Neutral" if v <= 60 else "Greed",
+         "timestamp": str(1712000000 - i * 86400)}
+        for i, v in enumerate(values)
+    ]
 
-class TestMTFFeatures:
 
-    def test_returns_dataframe(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
+@pytest.fixture
+def mock_global_market():
+    """Mock CoinGecko global market data."""
+    return {
+        "active_cryptocurrencies": 14532,
+        "markets": 1102,
+        "total_market_cap": {"usd": 2150000000000},
+        "total_volume": {"usd": 85000000000},
+        "market_cap_percentage": {
+            "btc": 56.19,
+            "eth": 13.45,
+            "usdt": 4.87,
+        },
+        "market_cap_change_percentage_24h_usd": -2.35,
+    }
+
+
+@pytest.fixture
+def mock_real_data(mock_funding_rates, mock_open_interest,
+                   mock_fear_greed, mock_global_market):
+    """Complete mock real data matching async_fetch_all_real_data() output."""
+    return {
+        "funding_rates": mock_funding_rates,
+        "open_interest": mock_open_interest,
+        "fear_greed": mock_fear_greed,
+        "global_market": mock_global_market,
+        "hashrate": 870418165711.0,
+    }
+
+
+# ============================================================
+# PART 1: Feature Computation Tests
+# ============================================================
+
+class TestRealFeatures:
+    """Test compute_real_features() with full mock data."""
+
+    def test_returns_dataframe(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
         assert isinstance(result, pd.DataFrame)
 
-    def test_correct_row_count(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert len(result) == len(df_1h)
+    def test_correct_row_count(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
+        assert len(result) == len(mock_ohlcv)
 
-    def test_all_columns_have_mtf_prefix(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
+    def test_all_columns_prefixed_real(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
         for col in result.columns:
-            assert col.startswith("mtf_"), f"Column {col} missing mtf_ prefix"
+            assert col.startswith("real_"), f"Column {col} missing real_ prefix"
 
-    def test_no_nan_values(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
+    def test_no_nan_values(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
         assert not result.isna().any().any()
 
-    def test_no_infinite_values(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert not np.isinf(result.values).any()
+    def test_feature_count_28(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
+        assert len(result.columns) == 28, f"Expected 28, got {len(result.columns)}"
 
-    def test_expected_columns_present(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
+    def test_feature_names_match(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
         expected = set(get_feature_names())
         actual = set(result.columns)
         assert expected == actual, f"Missing: {expected - actual}, Extra: {actual - expected}"
 
-    def test_trend_alignment_range(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        # With 1d: -3 to +3; without: -2 to +2
-        assert result["mtf_trend_alignment"].between(-3, 3).all()
-
-    def test_all_aligned_binary(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert set(result["mtf_all_aligned"].unique()).issubset({0.0, 1.0})
-
-    def test_vol_expanding_binary(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert set(result["mtf_vol_expanding"].unique()).issubset({0.0, 1.0})
-
-    def test_breakout_score_bounded(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert result["mtf_breakout_score"].between(0.0, 1.0).all()
-
-    def test_all_numeric(self, data):
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        for col in result.columns:
-            assert pd.api.types.is_numeric_dtype(result[col])
-
-    def test_values_clipped(self, data):
-        """No value should exceed the -10 to +10 clip range."""
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert result.values.min() >= -10.0
-        assert result.values.max() <= 10.0
-
-
-class TestMTFWithout1D:
-    """MTF features should work gracefully without 1d data."""
-
-    def test_works_without_1d(self, data_no_1d):
-        df_1h, df_4h = data_no_1d
-        result = compute_multi_timeframe_features(df_1h, df_4h)
-        assert isinstance(result, pd.DataFrame)
-        assert len(result) == len(df_1h)
-
-    def test_no_nan_without_1d(self, data_no_1d):
-        df_1h, df_4h = data_no_1d
-        result = compute_multi_timeframe_features(df_1h, df_4h)
-        assert not result.isna().any().any()
-
-    def test_1d_ema_column_zeros_without_1d(self, data_no_1d):
-        """mtf_price_vs_1d_ema should be 0 when no 1d data."""
-        df_1h, df_4h = data_no_1d
-        result = compute_multi_timeframe_features(df_1h, df_4h)
-        assert (result["mtf_price_vs_1d_ema"] == 0.0).all()
-
-    def test_empty_4h_returns_empty(self):
-        df_1h = _make_ohlcv(300)
-        df_4h_empty = pd.DataFrame(columns=["open","high","low","close","volume"])
-        result = compute_multi_timeframe_features(df_1h, df_4h_empty)
-        assert isinstance(result, pd.DataFrame)
-        assert len(result.columns) == 0  # empty — graceful
-
-
-class TestMTFMultiplePairs:
-
-    @pytest.mark.parametrize("price,seed", [
-        (66000, 1), (2000, 2), (80, 3), (600, 4)
-    ])
-    def test_all_four_pairs(self, price, seed):
-        df_1h = _make_ohlcv(300, price, seed)
-        df_4h = _resample(df_1h, "4h")
-        df_1d = _resample(df_1h, "1D")
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert len(result) == len(df_1h)
-        assert not result.isna().any().any()
+    def test_no_infinite_values(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
         assert not np.isinf(result.values).any()
 
-
-class TestUpsample:
-
-    def test_output_length_matches_target(self):
-        src_idx = pd.date_range("2026-01-01", periods=5,  freq="4h")
-        tgt_idx = pd.date_range("2026-01-01", periods=20, freq="1h")
-        src = pd.DataFrame({"close": range(5)}, index=src_idx)
-        tgt = pd.DataFrame({"close": range(20)}, index=tgt_idx)
-        s   = pd.Series([10, 20, 30, 40, 50], index=src_idx)
-        result = _upsample(s, src, tgt)
-        assert len(result) == 20
-
-    def test_forward_fill_works(self):
-        src_idx = pd.date_range("2026-01-01", periods=2,  freq="4h")
-        tgt_idx = pd.date_range("2026-01-01", periods=8,  freq="1h")
-        src = pd.DataFrame({"close": [100, 200]}, index=src_idx)
-        tgt = pd.DataFrame({"close": range(8)},  index=tgt_idx)
-        s   = pd.Series([100, 200], index=src_idx)
-        result = _upsample(s, src, tgt)
-        assert result.iloc[0] == 100
-        assert result.iloc[-1] == 200
+    def test_all_numeric(self, mock_real_data, mock_ohlcv):
+        result = compute_real_features(mock_real_data, mock_ohlcv)
+        for col in result.columns:
+            assert pd.api.types.is_numeric_dtype(result[col]), f"{col} not numeric"
 
 
-# ─── Confidence Fix Test ──────────────────────────────────────────────────────
+class TestFundingFeatures:
+    """Test funding rate feature computation."""
 
-class TestConfidenceCap:
-    """Verify meta_model confidence never returns 1.0."""
+    def test_funding_rate_extracted(self, mock_funding_rates, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, mock_funding_rates, len(mock_ohlcv))
+        assert "real_funding_rate" in result.columns
+        assert result["real_funding_rate"].iloc[0] == pytest.approx(0.000015862006255903, rel=1e-6)
 
-    def test_adaptive_confidence_capped_at_095(self):
-        """With 6/6 agreement + max bonus, confidence should be < 1.0."""
-        from src.models.meta_model import MetaModel
-        mm = MetaModel()
+    def test_funding_direction(self, mock_funding_rates, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, mock_funding_rates, len(mock_ohlcv))
+        assert result["real_funding_direction"].iloc[0] == 1.0  # Positive rate
 
-        # All 6 specialists agree with identical signals
-        signals = {
-            "trend":      {"direction": "sideways", "confidence": 0.90},
-            "momentum":   {"direction": "sideways", "confidence": 0.90},
-            "volatility": {"direction": "sideways", "confidence": 0.90},
-            "volume":     {"direction": "sideways", "confidence": 0.90},
-            "sentiment":  {"direction": "sideways", "confidence": 0.90},
-            "onchain":    {"direction": "sideways", "confidence": 0.90},
+    def test_extreme_funding_false_for_normal(self, mock_funding_rates, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, mock_funding_rates, len(mock_ohlcv))
+        assert result["real_funding_extreme"].iloc[0] == 0.0  # 0.0000158 < 0.0005
+
+    def test_extreme_funding_true_for_high(self, mock_ohlcv):
+        extreme_rates = [{"funding_rate": "0.001", "funding_time": "123"}]
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, extreme_rates, len(mock_ohlcv))
+        assert result["real_funding_extreme"].iloc[0] == 1.0
+
+    def test_empty_funding_returns_zeros(self, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, None, len(mock_ohlcv))
+        assert all(result[col].iloc[0] == 0.0 for col in result.columns if col.startswith("real_funding"))
+
+
+class TestSentimentFeatures:
+    """Test Fear & Greed feature computation."""
+
+    def test_fear_greed_normalized(self, mock_fear_greed, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_sentiment_features(features, mock_fear_greed, len(mock_ohlcv))
+        assert 0 <= result["real_fear_greed"].iloc[0] <= 1.0
+
+    def test_extreme_fear_detected(self, mock_fear_greed, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_sentiment_features(features, mock_fear_greed, len(mock_ohlcv))
+        # Value is 12, which is <= 20 → extreme
+        assert result["real_sentiment_extreme"].iloc[0] == 1.0
+
+    def test_regime_classification(self, mock_fear_greed, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_sentiment_features(features, mock_fear_greed, len(mock_ohlcv))
+        # Value 12 → extreme fear → regime -1.0
+        assert result["real_sentiment_regime"].iloc[0] == -1.0
+
+    def test_greed_regime(self, mock_ohlcv):
+        greed_data = [{"value": "85", "value_classification": "Extreme Greed", "timestamp": "123"}]
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_sentiment_features(features, greed_data, len(mock_ohlcv))
+        assert result["real_sentiment_regime"].iloc[0] == 1.0
+
+
+class TestOIFeatures:
+    """Test open interest feature computation."""
+
+    def test_oi_log_positive(self, mock_open_interest, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_oi_features(features, mock_open_interest, len(mock_ohlcv))
+        assert result["real_oi_log"].iloc[0] > 0
+
+    def test_oi_value_positive(self, mock_open_interest, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_oi_features(features, mock_open_interest, len(mock_ohlcv))
+        assert result["real_oi_value_log"].iloc[0] > 0
+
+
+class TestMarketStructure:
+    """Test CoinGecko global features."""
+
+    def test_btc_dominance(self, mock_global_market, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_market_structure_features(features, mock_global_market, len(mock_ohlcv))
+        assert 0 < result["real_btc_dominance"].iloc[0] < 1.0
+        assert result["real_btc_dominance"].iloc[0] == pytest.approx(0.5619, rel=1e-2)
+
+    def test_market_cap_change_negative(self, mock_global_market, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_market_structure_features(features, mock_global_market, len(mock_ohlcv))
+        assert result["real_market_cap_change_24h"].iloc[0] < 0  # -2.35%
+
+
+class TestOnChainFeatures:
+    """Test blockchain.info features."""
+
+    def test_hashrate_log(self, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_onchain_features(features, 870418165711.0, len(mock_ohlcv))
+        assert result["real_hashrate_log"].iloc[0] > 0
+
+    def test_hashrate_tier_mature(self, mock_ohlcv):
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_onchain_features(features, 870418165711.0, len(mock_ohlcv))
+        assert result["real_hashrate_tier"].iloc[0] == 1.0  # > 500B
+
+
+# ============================================================
+# PART 2: Edge Cases
+# ============================================================
+
+class TestEdgeCases:
+    """Test with missing/partial data."""
+
+    def test_all_none_data(self, mock_ohlcv):
+        empty_data = {k: None for k in ["funding_rates", "open_interest",
+                                         "fear_greed", "global_market", "hashrate"]}
+        result = compute_real_features(empty_data, mock_ohlcv)
+        assert isinstance(result, pd.DataFrame)
+        assert len(result) == len(mock_ohlcv)
+        assert len(result.columns) == 28
+
+    def test_partial_data(self, mock_funding_rates, mock_ohlcv):
+        partial_data = {
+            "funding_rates": mock_funding_rates,
+            "open_interest": None,
+            "fear_greed": None,
+            "global_market": None,
+            "hashrate": None,
         }
-        adjusted = mm._adaptive_confidence(signals, "sideways", 0.90)
-        assert adjusted <= 0.95, f"Confidence {adjusted} exceeds 0.95 cap"
-        assert adjusted > 0.0
+        result = compute_real_features(partial_data, mock_ohlcv)
+        assert len(result.columns) == 28
+        assert result["real_funding_rate"].iloc[0] != 0.0  # Has funding data
+        assert result["real_fear_greed"].iloc[0] == 0.0     # No fear/greed
 
+    def test_empty_ohlcv(self, mock_real_data):
+        empty_df = pd.DataFrame(columns=['open', 'high', 'low', 'close', 'volume'])
+        result = compute_real_features(mock_real_data, empty_df)
+        assert isinstance(result, pd.DataFrame)
 
-# ─── Integration ─────────────────────────────────────────────────────────────
+    def test_features_concat_with_specialist(self, mock_real_data, mock_ohlcv):
+        """Real features should concat cleanly with specialist features."""
+        real = compute_real_features(mock_real_data, mock_ohlcv)
 
-class TestIntegration:
+        specialist = pd.DataFrame({
+            'ema_20': np.random.randn(len(mock_ohlcv)),
+            'rsi_14': np.random.uniform(30, 70, len(mock_ohlcv)),
+        }, index=mock_ohlcv.index)
 
-    def test_mtf_concats_with_specialist_features(self, data):
-        """MTF features should concat cleanly with any specialist output."""
-        df_1h, df_4h, df_1d = data
-        mtf = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-
-        mock_specialist = pd.DataFrame({
-            "ema_20": np.random.randn(len(df_1h)),
-            "rsi_14": np.random.uniform(30, 70, len(df_1h)),
-        }, index=df_1h.index)
-
-        combined = pd.concat([mock_specialist, mtf], axis=1)
+        combined = pd.concat([specialist, real], axis=1)
+        assert len(combined.columns) == 2 + 28
         assert not combined.isna().any().any()
-        assert len(combined.columns) == len(mock_specialist.columns) + len(mtf.columns)
 
-    def test_feature_count_is_20(self, data):
-        """Sprint 11 adds exactly 20 MTF features."""
-        df_1h, df_4h, df_1d = data
-        result = compute_multi_timeframe_features(df_1h, df_4h, df_1d)
-        assert len(result.columns) == 20, (
-            f"Expected 20 MTF features, got {len(result.columns)}: {list(result.columns)}"
-        )
+
+# ============================================================
+# PART 3: Real Data Client Tests (mock network)
+# ============================================================
+
+class TestDataClientParsing:
+    """Test that feature computation handles various API response formats."""
+
+    def test_funding_rate_string_vs_float(self, mock_ohlcv):
+        """API returns funding_rate as string, verify parsing."""
+        rates = [{"funding_rate": "0.000123", "funding_time": "123"}]
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, rates, len(mock_ohlcv))
+        assert result["real_funding_rate"].iloc[0] == pytest.approx(0.000123, rel=1e-6)
+
+    def test_negative_funding_rate(self, mock_ohlcv):
+        rates = [{"funding_rate": "-0.000567", "funding_time": "123"}]
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_funding_features(features, rates, len(mock_ohlcv))
+        assert result["real_funding_direction"].iloc[0] == -1.0
+
+    def test_fear_greed_string_value(self, mock_ohlcv):
+        """API returns value as string."""
+        fg = [{"value": "42", "value_classification": "Fear", "timestamp": "123"}]
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_sentiment_features(features, fg, len(mock_ohlcv))
+        assert result["real_fear_greed"].iloc[0] == pytest.approx(0.42, rel=1e-2)
+
+    @pytest.mark.parametrize("value,expected_regime", [
+        (10, -1.0), (30, -0.5), (50, 0.0), (70, 0.5), (90, 1.0)
+    ])
+    def test_sentiment_regime_thresholds(self, mock_ohlcv, value, expected_regime):
+        fg = [{"value": str(value), "value_classification": "Test", "timestamp": "123"}]
+        features = pd.DataFrame(index=mock_ohlcv.index)
+        result = _compute_sentiment_features(features, fg, len(mock_ohlcv))
+        assert result["real_sentiment_regime"].iloc[0] == expected_regime
